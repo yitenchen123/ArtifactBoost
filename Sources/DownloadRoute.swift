@@ -104,7 +104,7 @@ enum RouteMode: String, CaseIterable, Identifiable, Codable, Sendable {
 
 /// 持久化的加速设置：在「设置」页调好并保存，下载时直接套用
 struct AccelerationSettings {
-    var connections: Int = 16
+    var connections: Int = 32
     var mode: RouteMode = .smart
     var customPrefix: String = ""
     /// 同时进行的下载数（IDM 的下载队列）：超过就排队，前面的完成自动补位
@@ -133,7 +133,7 @@ struct AccelerationSettings {
         let store = UserDefaults.standard
         var settings = AccelerationSettings()
         let stored = store.integer(forKey: Keys.connections)
-        settings.connections = stored > 0 ? stored : 16
+        settings.connections = stored > 0 ? stored : 32
         settings.mode = RouteMode(rawValue: store.string(forKey: Keys.mode) ?? "") ?? .smart
         settings.customPrefix = store.string(forKey: Keys.customPrefix) ?? ""
         let concurrent = store.integer(forKey: Keys.maxConcurrent)
