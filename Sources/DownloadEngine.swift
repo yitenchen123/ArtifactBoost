@@ -470,7 +470,6 @@ private final class ChannelsBox: @unchecked Sendable {
 /// 并发重试时 A 切到直连、B 又切回去，兜底形同虚设。
 /// 现在重试只用局部下标选地址，不再变异共享状态。
 private final class RouteChannel: @unchecked Sendable {
-    let session: URLSession
     /// 展示名（直连 / gh-proxy.com / …），用于诊断面板
     let name: String
     private let lock = NSLock()
@@ -478,8 +477,7 @@ private final class RouteChannel: @unchecked Sendable {
     private var speed: Double
     private var _throttled = false
 
-    init(session: URLSession, urls: [URL], speedHint: Double, name: String) {
-        self.session = session
+    init(urls: [URL], speedHint: Double, name: String) {
         self.urls = urls.isEmpty ? [] : urls
         self.speed = max(speedHint, 1)
         self.name = name
@@ -675,6 +673,7 @@ final class DownloadEngine: @unchecked Sendable {
     func cancel() {
         cancelledFlag.set()
         inflight.cancelAll()
+        HeaderProbeCoordinator.shared.cancelAll()
         lock.lock()
         let current = sessions
         lock.unlock()
@@ -748,8 +747,12 @@ final class DownloadEngine: @unchecked Sendable {
         let allowChunking: Bool
         /// 断点续传的键（下载项 id）
         let resumeKey: String?
-        /// 已知的文件体积（列表接口给的）：小文件直接单连接，省掉起步请求的 256KB 重复下载
+        /// 已知的文件体积（列表接口给的）：小文件直接单连接，省掉解析请求
         let expectedSize: Int64?
+        /// 能否直接用 stableURL 起步（公开仓库的发行版附件）：
+        /// 此时不需要先问 api.github.com 要签名地址，所有通道可以并发探测、
+        /// 谁先回谁开下，省掉最慢的那一跳。
+        let useStableStart: Bool
     }
 
     /// 多通道并行下载（IDM 式单请求起步）。
@@ -758,7 +761,6 @@ final class DownloadEngine: @unchecked Sendable {
         cancelledFlag.reset()
         inflight.reset()
         let startedAt = Date()
-        let plan = request.routes.isEmpty ? [ScoredRoute(route: .direct, speed: 1)] : request.routes
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("ab-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -781,45 +783,56 @@ final class DownloadEngine: @unchecked Sendable {
         let lanes = Self.safeLanes(requested: requestedLanes,
                                    bytesPerLane: Int(Self.maxSliceTarget))
 
-        // ---- 起步：一个请求同时完成「解析 / 探体积 / 拿首块」----
-        // 已知是小文件就不起步了：单连接本来就要整个下一遍，
-        // 再先拉 256KB 起步块等于白下一截（小文件占比不低，比如构建日志）。
-        var boot: EngineBootstrap? = nil
-        if request.allowChunking,
-           (request.expectedSize ?? Int64.max) >= Self.minChunkedTotal {
-            boot = try await fetchBootstrap(url: request.startURL,
-                                            authToken: request.authToken,
-                                            headers: request.startHeaders)
+        // 会话池：每个 lane 一条独立连接池（HTTP/2 会把同 session 的请求
+        // 多路复用到同一条 TCP，只拆 2 个 session 等于只有 2 条 TCP，
+        // 开再多并发也提不起速 —— 这是大文件慢的核心原因之一）。
+        let sessions = Self.makeSessions(lanes: lanes)
+        setSessions(sessions)
+        defer {
+            sessions.forEach { $0.invalidateAndCancel() }
+            setSessions([])
         }
-        if let status = boot?.status, !(200...299).contains(status) {
-            // 把常见的 GitHub 错误码翻译成人话，而不是笼统的「服务器响应异常」
-            switch status {
-            case 410:
-                // 410 = 产物已被 GitHub 清理，给用户一句明确的话
-                throw GitHubError.artifactExpired
-            case 401, 403, 404:
-                throw GitHubError.http(status, "")
-            default:
-                throw DownloadError.badResponse
-            }
-        }
-        let finalURL = boot?.finalURL ?? request.startURL
-        let total = boot?.total ?? (request.expectedSize ?? 0)
 
-        // 不支持分段 / 体积太小 / 探测不到体积：单连接（但依然带真实进度）
-        if boot?.chunked != true || total < Self.minChunkedTotal {
+        // 源码包这类明确不支持分段的，直接单连接（省掉一次解析探测的往返）
+        if !request.allowChunking {
             if let key = request.resumeKey { ResumeStore.shared.discard(key: key) }
-            let single = try await downloadSingle(url: finalURL,
+            let single = try await downloadSingle(url: request.startURL,
                                                  authToken: request.authToken,
                                                  headers: request.startHeaders,
                                                  into: outURL,
-                                                 expectedTotal: total,
+                                                 expectedTotal: request.expectedSize ?? 0,
                                                  progress: progress)
             return DownloadResult(fileURL: single.url,
                                   averageSpeed: Self.speed(bytes: single.bytes, since: startedAt),
                                   lanes: 1)
         }
 
+        // ---- 解析阶段：只读响应头（1 字节 Range），绝不读正文 ----
+        // 旧实现为了「单请求起步」在直连链路上拉 200MB 中的 256KB ——
+        // 国内直连 Azure 几十 KB/s，光这 256KB 就要好几秒，
+        // 用户看到的就是「点了下载半天不动、获取链接巨慢」。
+        // 现在：
+        //  1. 发行版附件直接拿各通道并发探测 stable URL，谁先回谁开下；
+        //  2. 构建产物/日志先发一个 1 字节请求拿签名地址，再并发探测镜像；
+        //  3. 探测拿到的响应头同时给出体积（Content-Range）和分段能力，
+        //     拿到即开始下载，延迟只有一个 RTT。
+        let resolved = try await resolveDownload(request)
+
+        // 不支持分段 / 体积太小 / 探测不到体积：单连接（但依然带真实进度）
+        if !resolved.chunked || resolved.total < Self.minChunkedTotal {
+            if let key = request.resumeKey { ResumeStore.shared.discard(key: key) }
+            let single = try await downloadSingle(url: resolved.primaryURL,
+                                                 authToken: request.authToken,
+                                                 headers: request.startHeaders,
+                                                 into: outURL,
+                                                 expectedTotal: resolved.total,
+                                                 progress: progress)
+            return DownloadResult(fileURL: single.url,
+                                  averageSpeed: Self.speed(bytes: single.bytes, since: startedAt),
+                                  lanes: 1)
+        }
+
+        let total = resolved.total
         // 断点续传：上次没下完的区间接着下，而不是从 0 重来。
         // 没有可用记录时也保留一个空上下文 —— 这样本次的进度会周期性落盘，
         // 用户中途被杀进程 / 点暂停后，下次能直接续上。
@@ -827,8 +840,8 @@ final class DownloadEngine: @unchecked Sendable {
         if let resumeKey = request.resumeKey {
             if var prepared = ResumeStore.shared.prepare(key: resumeKey,
                                                          total: total,
-                                                         etag: boot?.etag,
-                                                         lastModified: boot?.lastModified,
+                                                         etag: resolved.etag,
+                                                         lastModified: resolved.lastModified,
                                                          fileName: request.fileName) {
                 // 元数据里可能残留已越界的区间（文件被截断过），这里再夹一次
                 prepared = ResumeContext(key: prepared.key,
@@ -840,35 +853,366 @@ final class DownloadEngine: @unchecked Sendable {
             } else {
                 resume = ResumeContext(key: resumeKey,
                                        partURL: ResumeStore.shared.partURL(key: resumeKey),
-                                       etag: boot?.etag,
-                                       lastModified: boot?.lastModified,
+                                       etag: resolved.etag,
+                                       lastModified: resolved.lastModified,
                                        covered: [])
             }
         }
 
-        // 通道地址：用**重定向后的真实地址**给镜像套前缀。
-        // 这样连构建产物这种必须先拿签名地址的情况，也只需要一次解析（就在上面那个起步请求里）。
-        let channelURLs: [URL] = plan.map { scored in
-            switch scored.route.scope {
-            case .any:
-                return scored.route.apply(to: finalURL)
-            case .githubOnly:
-                guard let stable = request.stableURL else { return scored.route.apply(to: finalURL) }
-                return scored.route.apply(to: stable)
-            }
+        let channels = resolved.channels.map { ch in
+            RouteChannel(urls: ch.primary == ch.fallback ? [ch.primary] : [ch.primary, ch.fallback],
+                         speedHint: ch.speed,
+                         name: ch.route.isDirect ? DownloadRoute.direct.name : ch.route.name)
         }
 
-        let fileURL = try await segmentDownload(urls: channelURLs,
-                                                plan: plan,
+        let fileURL = try await segmentDownload(channels: channels,
+                                                sessions: sessions,
                                                 total: total,
                                                 outURL: outURL,
                                                 lanes: lanes,
                                                 resume: resume,
-                                                prefill: (boot?.data.isEmpty == false) ? boot?.data : nil,
                                                 progress: progress)
         return DownloadResult(fileURL: fileURL,
                               averageSpeed: Self.speed(bytes: total, since: startedAt),
                               lanes: lanes)
+    }
+
+    // MARK: - 解析阶段（多通道并发探测，只读响应头）
+
+    private struct ClassifiedProbe {
+        let ok: Bool
+        let total: Int64
+        let chunked: Bool
+    }
+
+    private struct ProbeOutcome: Sendable {
+        let route: DownloadRoute
+        let url: URL
+        let finalURL: URL?
+        let total: Int64
+        let chunked: Bool
+        let latency: TimeInterval
+        let httpStatus: Int?
+        let etag: String?
+        let lastModified: String?
+        let ok: Bool
+    }
+
+    private struct ResolvedChannel: Sendable {
+        let route: DownloadRoute
+        let primary: URL
+        let fallback: URL
+        let speed: Double
+    }
+
+    private struct ResolvedDownload: Sendable {
+        let channels: [ResolvedChannel]
+        let primaryURL: URL
+        let total: Int64
+        let chunked: Bool
+        let etag: String?
+        let lastModified: String?
+    }
+
+    private static func makeSessions(lanes: Int) -> [URLSession] {
+        let count = min(max(lanes, 1), 32)
+        var result: [URLSession] = []
+        result.reserveCapacity(count)
+        for _ in 0..<count {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 1800
+            // 每个 session 独立连接池；限制 2 条连接，配合多 session 拿到多条 TCP
+            config.httpMaximumConnectionsPerHost = 2
+            config.httpShouldUsePipelining = false
+            result.append(URLSession(configuration: config))
+        }
+        return result
+    }
+
+    private static func classifyProbe(_ http: HTTPURLResponse,
+                                      expectedSize: Int64?) -> ClassifiedProbe {
+        let status = http.statusCode
+        if status == 206,
+           let raw = http.value(forHTTPHeaderField: "Content-Range") {
+            let spec = raw.lowercased().hasPrefix("bytes")
+                ? String(raw.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                : raw.trimmingCharacters(in: .whitespaces)
+            let parts = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2,
+               let total = Int64(parts[1].trimmingCharacters(in: .whitespaces)), total > 0 {
+                return ClassifiedProbe(ok: true, total: total, chunked: true)
+            }
+            return ClassifiedProbe(ok: false, total: 0, chunked: false)
+        }
+        if (200...299).contains(status) {
+            if let raw = http.value(forHTTPHeaderField: "Content-Length"),
+               let parsed = Int64(raw), parsed > 0 {
+                return ClassifiedProbe(ok: true, total: parsed, chunked: false)
+            }
+            if let expected = expectedSize, expected > 0 {
+                return ClassifiedProbe(ok: true, total: expected, chunked: false)
+            }
+            return ClassifiedProbe(ok: true, total: 0, chunked: false)
+        }
+        return ClassifiedProbe(ok: false, total: 0, chunked: false)
+    }
+
+    /// 解析下载地址 + 并发探测所有通道。
+    ///
+    /// - 公开发行版（`useStableStart`）：直接对 `stableURL` 并发探测（直连会自己跟随 302
+    ///   拿到签名地址），不需要先连 api.github.com；
+    /// - 构建产物 / 日志 / 私有附件：先发一个 `Range: bytes=0-0` 的只读头请求拿到
+    ///   签名地址和体积，再把镜像前缀套到签名地址上并发探测；
+    /// - 探测只在拿到第一个可用通道后多等 250ms 收集其余结果，绝不为了等慢线推迟开始。
+    private func resolveDownload(_ request: Request) async throws -> ResolvedDownload {
+        let routes = request.routes.isEmpty ? [ScoredRoute(route: .direct, speed: 1)] : request.routes
+        var directBase: URL
+        var stableBase: URL? = request.stableURL
+        var knownTotal: Int64 = 0
+        var knownChunked: Bool? = nil
+        var etag: String? = nil
+        var lastModified: String? = nil
+
+        if request.useStableStart, let stable = request.stableURL {
+            directBase = stable
+        } else {
+            // 解析签名地址：只读响应头（1 字节 Range），**不跟随重定向** ——
+            // GitHub API 的 302 Location 本身就是签名地址，拿到这一跳就够了，
+            // 不必等 Azure 回包（直连 Azure 在部分网络下要好几秒才给响应头）。
+            var lastErr: Error = GitHubError.badResponse
+            var head: HTTPURLResponse? = nil
+            var headURL = request.startURL
+            for attempt in 0..<2 {
+                if isCancelled || Task.isCancelled { throw DownloadError.cancelled }
+                do {
+                    if let http = try await HeaderProbeCoordinator.shared.probe(
+                        url: request.startURL,
+                        headers: request.startHeaders,
+                        authToken: request.authToken,
+                        followRedirects: false) {
+                        head = http
+                        headURL = http.url ?? request.startURL
+                        break
+                    }
+                } catch {
+                    lastErr = error
+                }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            guard let http = head else { throw lastErr }
+            let status = http.statusCode
+            var redirectLocation: URL? = nil
+            if (300...399).contains(status) {
+                guard let raw = http.value(forHTTPHeaderField: "Location"),
+                      let resolved = URL(string: raw, relativeTo: request.startURL)?.absoluteURL else {
+                    throw GitHubError.badResponse
+                }
+                redirectLocation = resolved
+                headURL = resolved
+            } else if !(200...299).contains(status) {
+                switch status {
+                case 410: throw GitHubError.artifactExpired
+                case 401, 403, 404: throw GitHubError.http(status, "")
+                default: throw GitHubError.badResponse
+                }
+            }
+            etag = http.value(forHTTPHeaderField: "ETag")
+            lastModified = http.value(forHTTPHeaderField: "Last-Modified")
+            directBase = headURL
+            stableBase = request.stableURL
+
+            if redirectLocation == nil {
+                let classified = Self.classifyProbe(http, expectedSize: request.expectedSize)
+                knownTotal = classified.total
+                knownChunked = classified.chunked
+                if !classified.chunked {
+                    // 不支持 Range：单连接（源码包 / 小文件 / 镜像不支持分段）
+                    return ResolvedDownload(channels: [],
+                                            primaryURL: headURL,
+                                            total: knownTotal,
+                                            chunked: false,
+                                            etag: etag,
+                                            lastModified: lastModified)
+                }
+                if routes.count == 1, knownTotal >= Self.minChunkedTotal {
+                    let ch = ResolvedChannel(route: routes[0].route,
+                                             primary: headURL,
+                                             fallback: headURL,
+                                             speed: 1)
+                    return ResolvedDownload(channels: [ch],
+                                            primaryURL: headURL,
+                                            total: knownTotal,
+                                            chunked: true,
+                                            etag: etag,
+                                            lastModified: lastModified)
+                }
+            }
+        }
+
+        // 候选地址：直连用已解析的最终地址，镜像用 stableURL（有的话）或最终地址套前缀
+        var candidateURLs: [String: URL] = [:]
+        var candidates: [(ScoredRoute, URL)] = []
+        for scored in routes {
+            let url: URL
+            if scored.route.isDirect {
+                url = directBase
+            } else {
+                url = scored.route.apply(to: stableBase ?? directBase)
+            }
+            candidateURLs[scored.route.name] = url
+            candidates.append((scored, url))
+        }
+
+        let outcomes = await raceProbeCandidates(candidates: candidates, request: request)
+        let directOutcome = outcomes.first { $0.route.isDirect && $0.ok }
+        let fallbackURL = directOutcome?.finalURL ?? directBase
+
+        // 优先选支持 Range 的通道（能分段并发）；没有分段通道时才退回单连接
+        let okOutcomes = outcomes.filter { $0.ok }
+        let chunkedOutcomes = okOutcomes.filter { $0.chunked }
+        let pool = chunkedOutcomes.isEmpty ? okOutcomes : chunkedOutcomes
+        guard let best = pool.min(by: { $0.latency < $1.latency }) else {
+            // 全部探测失败：优先按直连的错误码给用户明确结论
+            if let directOutcome = outcomes.first(where: { $0.route.isDirect }),
+               let status = directOutcome.httpStatus {
+                switch status {
+                case 410: throw GitHubError.artifactExpired
+                case 401, 403, 404: throw GitHubError.http(status, "")
+                default: break
+                }
+            }
+            throw DownloadError.badResponse
+        }
+        let useChunked = !chunkedOutcomes.isEmpty
+
+        var channels: [ResolvedChannel] = []
+        var chosenNames = Set<String>()
+        for scored in routes {
+            guard let outcome = outcomes.first(where: { $0.route.name == scored.route.name }),
+                  outcome.ok else { continue }
+            // 有分段通道时，不支持 Range 的通道不参与分段下载
+            if useChunked && !outcome.chunked { continue }
+            let primary: URL
+            if scored.route.isDirect {
+                primary = outcome.finalURL ?? outcome.url
+            } else {
+                primary = outcome.url
+            }
+            // 响应越快的通道初始权重越高（延迟本身也是速度信号）
+            let score = max(1.0, 1.0 / max(outcome.latency, 0.05))
+            channels.append(ResolvedChannel(route: scored.route,
+                                            primary: primary,
+                                            fallback: fallbackURL,
+                                            speed: score))
+            chosenNames.insert(scored.route.name)
+        }
+
+        // 探测超时/未出结果的镜像仍保留低权重通道，让引擎有机会再试
+        for scored in routes where !scored.route.isDirect {
+            if chosenNames.contains(scored.route.name) { continue }
+            guard let url = candidateURLs[scored.route.name] else { continue }
+            channels.append(ResolvedChannel(route: scored.route,
+                                            primary: url,
+                                            fallback: fallbackURL,
+                                            speed: 0.2))
+        }
+
+        // 直连必须留在计划里作为兜底
+        if !channels.contains(where: { $0.route.isDirect }) {
+            channels.append(ResolvedChannel(route: .direct,
+                                            primary: fallbackURL,
+                                            fallback: fallbackURL,
+                                            speed: 0.5))
+        }
+
+        let total = knownTotal > 0 ? knownTotal : best.total
+        return ResolvedDownload(channels: channels,
+                                primaryURL: best.url,
+                                total: total,
+                                chunked: knownChunked ?? best.chunked,
+                                etag: etag ?? best.etag,
+                                lastModified: lastModified ?? best.lastModified)
+    }
+
+    private enum ProbeEvent: Sendable {
+        case outcome(ProbeOutcome)
+        case grace
+    }
+
+    /// 并发探测所有候选通道：拿到第一个可用结果后再多等 250ms 收集其余结果，然后立即开下。
+    private func raceProbeCandidates(candidates: [(ScoredRoute, URL)],
+                                     request: Request) async -> [ProbeOutcome] {
+        let totalCandidates = candidates.count
+        return await withTaskGroup(of: ProbeEvent.self) { group in
+            for (scored, url) in candidates {
+                group.addTask { [self] in
+                    let outcome = await self.probeCandidate(route: scored.route,
+                                                            url: url,
+                                                            request: request)
+                    return .outcome(outcome)
+                }
+            }
+            var outcomes: [ProbeOutcome] = []
+            var firstOK = false
+            var graceAdded = false
+            while let event = await group.next() {
+                switch event {
+                case .outcome(let outcome):
+                    outcomes.append(outcome)
+                    if outcome.ok, !firstOK, !graceAdded {
+                        firstOK = true
+                        graceAdded = true
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            return .grace
+                        }
+                    }
+                    if outcomes.count >= totalCandidates { return outcomes }
+                case .grace:
+                    group.cancelAll()
+                    return outcomes
+                }
+            }
+            return outcomes
+        }
+    }
+
+    private func probeCandidate(route: DownloadRoute,
+                                url: URL,
+                                request: Request) async -> ProbeOutcome {
+        let started = Date()
+        do {
+            // Token 只发给 GitHub 自己的域名；镜像探测不带 Token、不带 API 专用头
+            let headers = route.isDirect ? request.startHeaders : [:]
+            let token = route.isDirect ? request.authToken : nil
+            let http = try await HeaderProbeCoordinator.shared.probe(url: url,
+                                                                     headers: headers,
+                                                                     authToken: token)
+            let latency = Date().timeIntervalSince(started)
+            guard let http else {
+                return ProbeOutcome(route: route, url: url, finalURL: nil, total: 0,
+                                    chunked: false, latency: latency, httpStatus: nil,
+                                    etag: nil, lastModified: nil, ok: false)
+            }
+            let classified = Self.classifyProbe(http, expectedSize: request.expectedSize)
+            return ProbeOutcome(route: route,
+                                url: url,
+                                finalURL: http.url,
+                                total: classified.total,
+                                chunked: classified.chunked,
+                                latency: latency,
+                                httpStatus: http.statusCode,
+                                etag: http.value(forHTTPHeaderField: "ETag"),
+                                lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
+                                ok: classified.ok)
+        } catch {
+            return ProbeOutcome(route: route, url: url, finalURL: nil, total: 0,
+                                chunked: false, latency: Date().timeIntervalSince(started),
+                                httpStatus: nil, etag: nil, lastModified: nil, ok: false)
+        }
     }
 
     private static func speed(bytes: Int64, since start: Date) -> Double {
@@ -885,38 +1229,22 @@ final class DownloadEngine: @unchecked Sendable {
     ///
     /// 这样就不会再出现「刚开始很快、到后面掉到几十 KB」：
     /// 那正是老实现里「一条慢连接独自收尾，其余连接全部空转」造成的。
-    private func segmentDownload(urls: [URL],
-                                 plan: [ScoredRoute],
+    private func segmentDownload(channels: [RouteChannel],
+                                 sessions: [URLSession],
                                  total: Int64,
                                  outURL: URL,
                                  lanes: Int,
                                  resume: ResumeContext?,
-                                 prefill: Data?,
                                  progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> URL {
         // 车道状态看板：worker 实时登记，进度回调每拍取走一份快照。
         // 先于 accumulator 建好，因为 accumulator 的快照闭包要读它。
         let board = LaneBoard(target: lanes)
         // 通道列表要等 session 建好才有，这里先留一个可回填的盒子。
         let channelsBox = ChannelsBox()
+        channelsBox.set(channels)
 
         // 续传时「已经下好的字节」要算进进度起点，否则界面会从 0% 开始跳
-        var seededCovered = resume?.covered ?? []
-        var prefillOffset: Int64 = 0
-        var prefillData: Data? = nil
-        if let prefill, !prefill.isEmpty {
-            // 起步请求已经下好的那一小块直接算作已完成：
-            // 少发一次请求，用户也能立刻看到进度条动起来。
-            prefillOffset = 0
-            // 如果 0 这段本来就在续传记录里，就不用重复写了
-            let alreadyCovered = seededCovered.contains { $0.contains(0) && $0.upperBound >= Int64(prefill.count - 1) }
-            if !alreadyCovered {
-                let end = Int64(prefill.count) - 1
-                if end < total {
-                    prefillData = prefill
-                    seededCovered.append(0...end)
-                }
-            }
-        }
+        let seededCovered = resume?.covered ?? []
         let seededBytes = seededCovered.reduce(Int64(0)) { $0 + ($1.upperBound - $1.lowerBound + 1) }
         let accumulator = ProgressAccumulator(total: total,
                                               initial: seededBytes,
@@ -929,44 +1257,6 @@ final class DownloadEngine: @unchecked Sendable {
                            isActive: active.contains($0.name))
             })
         }
-
-        // 关键：Cloudflare 这类 CDN 会协商 HTTP/2，所有请求被多路复用到同一条 TCP 连接上，
-        // 长链路下单连接带宽就是天花板，开再多"连接"也没用。
-        // 每个 URLSession 有独立的连接池，拆成多个会话才能真正拿到多条并行连接。
-        let sessionCount = min(8, max(1, lanes / 8))
-        let perSessionLimit = max(1, lanes / sessionCount)
-        var sessions: [URLSession] = []
-        for _ in 0..<sessionCount {
-            let config = URLSessionConfiguration.ephemeral
-            // **关键**：`timeoutIntervalForRequest` 是 **idle 超时** —— 它按
-            // 「两次收到数据之间的间隔」计时，而 CDN 的心跳字节会不断重置它，
-            // 结果就是「看着在动、实际一动不动」的连接永远不超时。
-            // 以前设 60s，配合 3600s 的资源总时长，一条挂住的连接能占着
-            // 一条 lane 一小时。现在收紧到 20s，并靠 StallWatchdog + 单片
-            // 总时长上限双重兜底，最坏情况也只是丢掉这一片、换线重试。
-            config.timeoutIntervalForRequest = 20
-            config.timeoutIntervalForResource = 1800
-            config.httpMaximumConnectionsPerHost = perSessionLimit
-            sessions.append(URLSession(configuration: config))
-        }
-        setSessions(sessions)
-        defer {
-            sessions.forEach { $0.invalidateAndCancel() }
-            setSessions([])
-        }
-
-        let directIndex = plan.firstIndex(where: { $0.route.isDirect }) ?? 0
-        let direct = urls[min(directIndex, urls.count - 1)]
-        let channels: [RouteChannel] = plan.enumerated().map { index, scored in
-            let primary = urls[min(index, urls.count - 1)]
-            // 镜像挂掉/被限流时自动退回直连
-            let endpoints = primary == direct ? [primary] : [primary, direct]
-            return RouteChannel(session: sessions[index % sessions.count],
-                                urls: endpoints,
-                                speedHint: max(scored.speed, 1),
-                                name: scored.route.name)
-        }
-        channelsBox.set(channels)
 
         // 每条通道分到的并发额度（单通道配额）：通道数少就给得多，
         // 免得 4 条镜像时每条只剩 4 个并发、根本压不满带宽。
@@ -997,11 +1287,8 @@ final class DownloadEngine: @unchecked Sendable {
         // 以前收尾只校验 size == total（总量），而「重复写一段 + 漏写一段」
         // 的总量可能相等 —— 文件大小对、内容错，症状就是「能下完但解压不了」。
         let ledger = WriteLedger(total: total)
-        // 续传的旧区间 + 起步请求拿到的首块，都先记进账本
+        // 续传的旧区间先记进账本
         ledger.seed(seededCovered)
-        if let prefillData {
-            sink.write(prefillData, at: prefillOffset)
-        }
 
         // 周期性 checkpoint：进程被杀时内存里的账本会丢，
         // 每 1.5s 把「已覆盖区间」写进磁盘，重启后最多只重下 1.5 秒的量。
@@ -1136,6 +1423,7 @@ final class DownloadEngine: @unchecked Sendable {
                     let capturedChannels = channels
                     group.addTask { [self] in
                         await runSlice(laneId: laneId,
+                                       session: sessions[laneId % sessions.count],
                                        channel: channel,
                                        channels: capturedChannels,
                                        initial: work,
@@ -1243,8 +1531,10 @@ final class DownloadEngine: @unchecked Sendable {
                         repairLimiter.noteDispatch()
                         repairActive.increment()
                         dispatched = true
+                        let repairLaneId = laneCounter.next()
                         group.addTask { [self] in
-                            await runSlice(laneId: 0,
+                            await runSlice(laneId: repairLaneId,
+                                           session: sessions[repairLaneId % sessions.count],
                                            channel: channel,
                                            channels: channels,
                                            initial: work,
@@ -1299,6 +1589,7 @@ final class DownloadEngine: @unchecked Sendable {
     /// 攥着一段区间，一小片一小片地取数据；取完就要新活儿，绝不空转。
     /// 重试走跨通道（首轮初始线、后续换线、末轮直连兜底），成功按实际通道归因。
     private func runSlice(laneId: Int,
+                          session: URLSession,
                           channel: RouteChannel,
                           channels: [RouteChannel],
                           initial: Chunk,
@@ -1357,6 +1648,7 @@ final class DownloadEngine: @unchecked Sendable {
 
             do {
                 let (outcome, winner, finalURL) = try await fetchSlice(chunk: Chunk(start: from, end: to),
+                                                                        session: session,
                                                                         pool: pool,
                                                                         board: board,
                                                                         laneId: laneId,
@@ -1588,6 +1880,7 @@ final class DownloadEngine: @unchecked Sendable {
     /// 全程只用局部变量选地址，不再变异共享 `RouteChannel`，并发重试互不踩。
     /// 返回成功时的实际通道，调用方按它做 `observe/reward`，限流标记不张冠李戴。
     private func fetchSlice(chunk: Chunk,
+                            session: URLSession,
                             pool: SlicePool,
                             board: LaneBoard,
                             laneId: Int,
@@ -1653,7 +1946,7 @@ final class DownloadEngine: @unchecked Sendable {
                 // 超时胜出时抛出的 incomplete 会走既有重试换线，group 退出时顺带掐掉慢请求。
                 let timeoutMs = Self.sliceTimeoutMs(length: chunk.length)
                 let (data, response): (Data, URLResponse) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { grp in
-                    grp.addTask { [self] in try await self.send(finishedRequest, on: active.session) }
+                    grp.addTask { [self] in try await self.send(finishedRequest, on: session) }
                     grp.addTask {
                         try await Task.sleep(for: .milliseconds(Int(timeoutMs)))
                         throw DownloadError.incomplete
@@ -2263,7 +2556,123 @@ private final class TaskHolder: @unchecked Sendable {
     }
 }
 
-// MARK: - 起步请求
+// MARK: - 响应头探测（只读头，不读正文）
+
+/// 并发探测用的「共享探针会话」。
+///
+/// 只为了拿响应头：收到响应头立刻 `completionHandler(.cancel)` 掐断正文，
+/// 哪怕服务器忽略 Range 回 200 全量，也绝不会把几百 MB 正文读进内存。
+/// 所有探测共用同一个会话（共享连接池），不会像每次新建 URLSession 那样
+/// 为每个候选都重新做 DNS + TCP + TLS 握手。
+private final class HeaderProbeCoordinator: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = HeaderProbeCoordinator()
+
+    private let lock = NSLock()
+    private var responses: [Int: HTTPURLResponse] = [:]
+    private var continuations: [Int: CheckedContinuation<HTTPURLResponse?, Never>] = [:]
+    private var noRedirectTasks: Set<Int> = []
+    private var session: URLSession!
+
+    private override init() {
+        super.init()
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    /// 发 `Range: bytes=0-0` 请求，只返回响应头（含跟随 302 之后的 final URL）。
+    ///
+    /// - Parameter followRedirects: 解析 API 地址时传 `false` ——
+    ///   GitHub API 的 302 `Location` 就是签名地址，拿到响应头即可，不必等 Azure 回包；
+    ///   走镜像/直连下载时才传 `true`，直接跟随到最终存储。
+    func probe(url: URL,
+               headers: [String: String],
+               authToken: String?,
+               followRedirects: Bool = true) async throws -> HTTPURLResponse? {
+        if Task.isCancelled { return nil }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        request.setValue("ArtifactBoost", forHTTPHeaderField: "User-Agent")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        // Token 只发给 GitHub 自己的域名，绝不外泄给镜像
+        if let authToken, Self.isGitHubHost(url.host) {
+            request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        request.timeoutInterval = 6
+
+        let task = session.dataTask(with: request)
+        let id = task.taskIdentifier
+        if !followRedirects {
+            lock.lock()
+            noRedirectTasks.insert(id)
+            lock.unlock()
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<HTTPURLResponse?, Never>) in
+                lock.lock()
+                continuations[id] = continuation
+                lock.unlock()
+                task.resume()
+                if Task.isCancelled { task.cancel() }
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        lock.lock()
+        let block = noRedirectTasks.contains(task.taskIdentifier)
+        lock.unlock()
+        // 传 nil 表示不跟随重定向，把 3xx 响应原样交给 didReceive response
+        completionHandler(block ? nil : request)
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse {
+            lock.lock()
+            responses[dataTask.taskIdentifier] = http
+            lock.unlock()
+        }
+        // 不要正文，立刻掐断
+        completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let http = responses.removeValue(forKey: task.taskIdentifier)
+        let continuation = continuations.removeValue(forKey: task.taskIdentifier)
+        noRedirectTasks.remove(task.taskIdentifier)
+        lock.unlock()
+        continuation?.resume(returning: http)
+    }
+
+    func cancelAll() {
+        session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+    }
+
+    private static func isGitHubHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "github.com"
+            || host.hasSuffix(".github.com")
+            || host == "githubusercontent.com"
+            || host.hasSuffix(".githubusercontent.com")
+    }
+}
+
+// MARK: - 起步请求（旧实现保留，未再调用）
 
 /// 只读「响应头 + 首块正文」的收集器。
 ///

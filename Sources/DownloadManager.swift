@@ -342,9 +342,9 @@ final class DownloadManager: ObservableObject {
         if candidates.count > 1, let host = start.url.host, let cached = probeCache.cached(for: host) {
             let names = Set(candidates.map { $0.name })
             plan = Self.plan(from: cached.filter { names.contains($0.route.name) }, candidates: candidates)
-        } else if candidates.count > 1, item.source.supportsChunkedDownload {
-            warmProbeCandidates(startURL: start.url, routes: candidates, stableURL: stableURL)
         }
+        // 不再做「后台预热探测」：引擎在每次下载开始时自己并发探测所有通道
+        // （只读响应头，1 字节），既不用等结果，也不会和正在下载的任务抢带宽。
 
         return DownloadEngine.Request(startURL: start.url,
                                       stableURL: stableURL,
@@ -355,7 +355,9 @@ final class DownloadManager: ObservableObject {
                                       connections: settings.clampedConnections,
                                       allowChunking: item.source.supportsChunkedDownload,
                                       resumeKey: item.id,
-                                      expectedSize: item.size)
+                                      expectedSize: item.size,
+                                      useStableStart: !item.isPrivate && stableURL != nil
+                                          && item.source.supportsChunkedDownload)
     }
 
     /// 后台预热通道探测：不阻塞本次下载，只为下一次（或下一个附件）省掉试错。
