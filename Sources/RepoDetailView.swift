@@ -444,18 +444,38 @@ struct RepoDetailView: View {
         do {
             switch tab {
             case .overview:
-                // 概览页除了 README，还要展示「最新发行版」入口，所以顺带拉一次 releases。
-                // 失败时静默跳过，不能因为发行版接口报错就让 README 显示不出来。
-                if !releasesLoaded || force,
-                   let loaded = try? await client.releases(repo: repo) {
+                // 概览页除了 README，还要展示「最新发行版」入口。
+                // 两个接口并发发（以前是串行等两次 RTT，慢网络下肉眼可见地卡）。
+                // 发行版失败时静默跳过，不能因为发行版接口报错就让 README 显示不出来。
+                let needReleases = !releasesLoaded || force
+                async let pendingReleases: [GHRelease]? = {
+                    guard needReleases else { return nil }
+                    return try? await client.releases(repo: repo)
+                }()
+                let needReadme = readme == nil || force
+                if needReadme {
+                    readmeLoading = true
+                    readmeFailed = false
+                }
+                do {
+                    if needReadme {
+                        readme = try await client.readme(repo: repo)
+                    }
+                } catch {
+                    readmeLoading = false
+                    readmeFailed = true
+                    errorMessage = session.message(for: error)
+                    if let loaded = await pendingReleases {
+                        releases = loaded
+                        releasesLoaded = true
+                    }
+                    return
+                }
+                readmeLoading = false
+                if let loaded = await pendingReleases {
                     releases = loaded
                     releasesLoaded = true
                 }
-                guard readme == nil || force else { return }
-                readmeLoading = true
-                defer { readmeLoading = false }
-                readmeFailed = false
-                readme = try await client.readme(repo: repo)
 
             case .builds:
                 guard !runsLoaded || force else { return }
